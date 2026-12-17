@@ -1,7 +1,10 @@
 import { Router } from "express";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { requireAuth } from "../auth/middleware";
+import { createIntegrationRouter, handleAsync, integrationNotFound } from "../auth/integrationApi";
+import { env } from "../env";
 
 const viewSchema = z.object({
   view: z.enum(["current", "archived", "favorited"]).optional(),
@@ -24,11 +27,7 @@ const updateSchema = z.object({
   archived: z.boolean().optional(),
 });
 
-export const todosRouter = Router();
-
-todosRouter.use(requireAuth);
-
-todosRouter.get("/", async (req, res) => {
+const listTodos = handleAsync(async (req, res) => {
   const parsed = viewSchema.safeParse(req.query);
   if (!parsed.success) {
     res.status(400).json({ error: "invalid_query", details: parsed.error.flatten() });
@@ -61,7 +60,18 @@ todosRouter.get("/", async (req, res) => {
   res.json(todos);
 });
 
-todosRouter.post("/", async (req, res) => {
+const getTodo = handleAsync(async (req, res) => {
+  const todo = await prisma.todo.findFirst({
+    where: { id: req.params.id, userId: req.user!.id },
+  });
+  if (!todo) {
+    res.status(404).json({ error: "todo_not_found" });
+    return;
+  }
+  res.json(todo);
+});
+
+const createTodo = handleAsync(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
@@ -82,14 +92,14 @@ todosRouter.post("/", async (req, res) => {
   res.status(201).json(todo);
 });
 
-todosRouter.patch("/:id", async (req, res) => {
+const updateTodo = handleAsync(async (req, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
     return;
   }
 
-  const data: Record<string, unknown> = {};
+  const data: Prisma.TodoUpdateInput = {};
   if (parsed.data.title !== undefined) data.title = parsed.data.title;
   if (parsed.data.description !== undefined) data.description = parsed.data.description;
   if (parsed.data.dueAt !== undefined) {
@@ -101,17 +111,26 @@ todosRouter.patch("/:id", async (req, res) => {
     data.archivedAt = parsed.data.archived ? new Date() : null;
   }
 
-  const result = await prisma.todo.updateMany({
-    where: { id: req.params.id, userId: req.user!.id },
-    data,
-  });
-  if (result.count === 0) {
-    res.status(404).json({ error: "todo_not_found" });
-    return;
+  try {
+    const updated = await prisma.todo.update({
+      where: { id: req.params.id, userId: req.user!.id },
+      data,
+    });
+    res.json(updated);
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+      res.status(404).json({ error: "todo_not_found" });
+      return;
+    }
+    throw error;
   }
-  const updated = await prisma.todo.findUnique({ where: { id: req.params.id } });
-  res.json(updated);
 });
+
+export const todosRouter = Router();
+todosRouter.use(requireAuth);
+todosRouter.get("/", listTodos);
+todosRouter.post("/", createTodo);
+todosRouter.patch("/:id", updateTodo);
 
 todosRouter.delete("/:id", async (req, res) => {
   const result = await prisma.todo.deleteMany({
@@ -123,3 +142,12 @@ todosRouter.delete("/:id", async (req, res) => {
   }
   res.status(204).send();
 });
+
+export const todosApiRouter = createIntegrationRouter(
+  "todos", env.TODOS_API_TOKEN_SHA256, env.TODOS_API_DISCORD_USER_ID,
+);
+todosApiRouter.get("/", listTodos);
+todosApiRouter.get("/:id", getTodo);
+todosApiRouter.post("/", createTodo);
+todosApiRouter.patch("/:id", updateTodo);
+todosApiRouter.use(integrationNotFound);

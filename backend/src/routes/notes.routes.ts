@@ -1,5 +1,8 @@
 import { Router } from "express";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { createIntegrationRouter, handleAsync, integrationNotFound } from "../auth/integrationApi";
+import { env } from "../env";
 import { prisma } from "../prisma";
 import { requireAuth } from "../auth/middleware";
 
@@ -13,11 +16,7 @@ const updateSchema = z.object({
   content: z.string().max(10000).nullable().optional(),
 });
 
-export const notesRouter = Router();
-
-notesRouter.use(requireAuth);
-
-notesRouter.get("/", async (req, res) => {
+const listNotes = handleAsync(async (req, res) => {
   const notes = await prisma.note.findMany({
     where: { userId: req.user!.id },
     orderBy: { updatedAt: "desc" },
@@ -25,7 +24,7 @@ notesRouter.get("/", async (req, res) => {
   res.json(notes);
 });
 
-notesRouter.post("/", async (req, res) => {
+const createNote = handleAsync(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
@@ -43,30 +42,29 @@ notesRouter.post("/", async (req, res) => {
   res.status(201).json(note);
 });
 
-notesRouter.patch("/:id", async (req, res) => {
+const updateNote = handleAsync(async (req, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
     return;
   }
 
-  const data: Record<string, unknown> = {};
-  if (parsed.data.title !== undefined) data.title = parsed.data.title;
-  if (parsed.data.content !== undefined) data.content = parsed.data.content;
-
-  const result = await prisma.note.updateMany({
-    where: { id: req.params.id, userId: req.user!.id },
-    data,
-  });
-  if (result.count === 0) {
-    res.status(404).json({ error: "note_not_found" });
-    return;
+  try {
+    const updated = await prisma.note.update({
+      where: { id: req.params.id, userId: req.user!.id },
+      data: parsed.data,
+    });
+    res.json(updated);
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+      res.status(404).json({ error: "note_not_found" });
+      return;
+    }
+    throw error;
   }
-  const updated = await prisma.note.findUnique({ where: { id: req.params.id } });
-  res.json(updated);
 });
 
-notesRouter.delete("/:id", async (req, res) => {
+const deleteNote = handleAsync(async (req, res) => {
   const result = await prisma.note.deleteMany({
     where: { id: req.params.id, userId: req.user!.id },
   });
@@ -76,3 +74,19 @@ notesRouter.delete("/:id", async (req, res) => {
   }
   res.status(204).send();
 });
+
+export const notesRouter = Router();
+notesRouter.use(requireAuth);
+notesRouter.get("/", listNotes);
+notesRouter.post("/", createNote);
+notesRouter.patch("/:id", updateNote);
+notesRouter.delete("/:id", deleteNote);
+
+export const notesApiRouter = createIntegrationRouter(
+  "notes", env.NOTES_API_TOKEN_SHA256, env.NOTES_API_DISCORD_USER_ID, "64kb",
+);
+notesApiRouter.get("/", listNotes);
+notesApiRouter.post("/", createNote);
+notesApiRouter.patch("/:id", updateNote);
+notesApiRouter.delete("/:id", deleteNote);
+notesApiRouter.use(integrationNotFound);
